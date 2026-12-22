@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta name="app-build" content="2026-12-22·a8f55701">
+<meta name="app-build" content="2026-12-23·31ffc1ea">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
@@ -18,6 +18,11 @@
   Метка сборки (app-build) должна оставаться в самом начале файла: её ставит tools/stamp.py — ту же, что в sw.js.
   sw.js хранит копию приложения на устройстве и скачивает новую версию в фоне (блок «обновление в фоне» ниже).
 -->
+<script>
+  // true — страница открылась после фонового обновления, false — обычный запуск. После обновления человек возвращается
+  // туда, где был: заставку и приветствие не показывать. Стоит в <head>, чтобы признак был готов до первого экрана.
+  window.appUpdated = /[?&]app-v=/.test(location.search);
+</script>
 <style>
   :root {
     --bg: #f2f2f7;
@@ -275,7 +280,7 @@
   // ---------- что приложение сообщает обновлению ----------
   // Обе настройки — до блока «обновление в фоне» и после того, как первый экран нарисован.
 
-  // Обновляться сейчас нельзя? Вернуть true, пока идёт тест, открыто окно, играет звук, не сохранена форма…
+  // Обновляться сейчас нельзя? Вернуть true, пока идёт заставка или тест, открыто окно, играет звук, не сохранена форма…
   // Курсор в поле ввода учитывается и без этого.
   window.appBusy = window.appBusy || (() => false);
 
@@ -347,10 +352,9 @@
   (async () => {
     const back = sess.get('back');
     sess.del('back');
-    const fresh = /[?&]app-v=/.test(location.search);
     const q = query().join('&');
     if (location.search.slice(1) !== q) { try { history.replaceState(null, '', location.pathname + (q ? '?' + q : '') + location.hash); } catch (e) { /* не страшно */ } }
-    if (!fresh || !back || Date.now() - back.at > 86400000) return;
+    if (!window.appUpdated || !back || Date.now() - back.at > 86400000) return;
     try {
       const wait = back.screen == null ? null : window.appScreen.restore(back.screen);
       if (wait && wait.then) await wait; // экран рисуется не сразу — прокрутим, когда будет готов

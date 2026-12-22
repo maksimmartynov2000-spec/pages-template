@@ -89,7 +89,11 @@ const ok = (cond, what) => { console.log((cond ? '  ✓ ' : '  ✗ ') + what); i
       fix('appBusy', () => window.__busy);
       fix('appScreen', { save: () => window.__screen, restore: (s) => { window.__restored = s; } });
       document.addEventListener('readystatechange', () => { document.documentElement.style.minHeight = '4000px'; });
-      new MutationObserver((_, o) => { if (document.body) { document.body.style.minHeight = '4000px'; o.disconnect(); } }).observe(document, { childList: true, subtree: true });
+      new MutationObserver((_, o) => {
+        if (!document.body) return;
+        window.__early = window.appUpdated; // каким был признак, пока на экране ещё ничего нет
+        document.body.style.minHeight = '4000px'; o.disconnect();
+      }).observe(document, { childList: true, subtree: true });
     });
     return ctx;
   };
@@ -115,11 +119,13 @@ const ok = (cond, what) => { console.log((cond ? '  ✓ ' : '  ✗ ') + what); i
     await page.waitForTimeout(1000);
   };
   const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const updated = async (page, v) => eq(await page.evaluate(() => [window.__early, window.appUpdated]), [v, v]); // и до первого экрана, и потом
 
   console.log('Обновление в фоне:');
   put('/one/', 1);
   let ctx = await phone(), page = await open(ctx, '/one/?class=7#part');
   ok(eq([await page.evaluate(() => window.__upd.on), await found(page), await caches_(page)], [true, '', ['app:/one/:' + V(1)]]), 'первый запуск — копия на устройстве, имя из адреса приложения');
+  ok(await updated(page, false), 'обычный запуск — appUpdated: false');
   await vis(page, 'hidden'); await vis(page, 'visible');
   ok(await same(page), 'та же версия — свернули и вернулись, ничего не происходит');
 
@@ -136,9 +142,12 @@ const ok = (cond, what) => { console.log((cond ? '  ✓ ' : '  ✗ ') + what); i
   ok(await till(page, 'build', V(2)), 'свернули — включилась новая версия');
   ok(await page.evaluate(() => Math.round(window.scrollY)) === 777, 'прокрутка на месте');
   ok(eq(await page.evaluate(() => window.__restored), { tab: 'третья' }), 'свой экран вернулся (appScreen)');
+  ok(await updated(page, true), 'appUpdated: true, и готов до первого экрана — заставку можно не показывать');
   ok(page.url() === origin + '/one/?class=7#part', 'адрес прежний, без служебной метки');
   ok(eq(await caches_(page), ['app:/one/:' + V(2)]), 'прежняя копия удалена');
   if (note) ok(await page.inputValue('#note') === 'пишу заметку', 'заметка сохранилась');
+  await page.reload();
+  ok(await updated(page, false), 'страницу перезагрузили — appUpdated снова false');
 
   await page.evaluate(() => {
     window.__same = true;
@@ -163,6 +172,7 @@ const ok = (cond, what) => { console.log((cond ? '  ✓ ' : '  ✗ ') + what); i
   await check(page); await till(page, 'found', V(4));
   await page.close(); page = await open(ctx, '/one/');
   ok(await till(page, 'build', V(4)), 'закрыли и открыли заново — сразу новая версия');
+  ok(await updated(page, false), 'и это обычный запуск — appUpdated: false');
 
   console.log('Только целиком и одной версии:');
   putSw('/one/', 5); // sw.js уже новый, а страницу сервер отдаёт прежнюю
