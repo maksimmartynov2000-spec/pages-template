@@ -1,40 +1,69 @@
-// Проверка шаблона: вид на ширине 393 (iPhone 15) и 744 (iPad mini), светлая и тёмная тема, и самообновление.
+// Проверка: вид на ширине 393 (iPhone 15) и 744 (iPad mini), светлая и тёмная тема; список файлов в sw.js;
+// обновление в фоне, работа без интернета, два приложения на одном адресе.
 // Запуск: node tools/check.js   (нужен Playwright; скриншоты — в .work/)
 const { chromium } = require('playwright');
+const { execFileSync } = require('child_process');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..');
 const WORK = path.join(ROOT, '.work');
-fs.mkdirSync(WORK, { recursive: true });
 
-// копия сайта во временной папке: в ней меняем метку, чтобы изобразить «вышла новая версия»
-const SITE = path.join(WORK, 'site');
-fs.mkdirSync(SITE, { recursive: true });
-const SRC = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
-const put = (build) => fs.writeFileSync(path.join(SITE, 'index.html'), SRC.replace(/(name="app-build" content=")[^"]*/, '$1' + build));
+// Что лежит в репозитории, но самому приложению не нужно. Всё остальное должно быть в списке FILES в sw.js.
+const NOT_SITE = [/^sw\.js$/, /^tools\//, /(^|\/)\./, /\.md$/i, /^LICENSE/i, /^CNAME$/];
 
+const PAGE = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+const SW = fs.readFileSync(path.join(ROOT, 'sw.js'), 'utf8');
+const RX_META = /(<meta name="app-build" content=")([^"]*)/, RX_BUILD = /^(const BUILD = ')([^']*)/m, RX_FILES = /^const FILES = \[([\s\S]*?)\];$/m;
+const FILES = [...((SW.match(RX_FILES) || [])[1] || '').matchAll(/(['"])(.+?)\1/g)].map((m) => m[2]);
+
+// Сайт на время проверок — в памяти: адрес → содержимое. Приложения лежат в папках, как на github.io.
+const site = new Map();
+let down = false; // «интернета нет»
+const V = (n) => `2026-01-0${n}·${String(n).repeat(8)}`;
+const putPage = (app, n) => site.set(app, PAGE.replace(RX_META, (_, a) => a + V(n)));
+const putSw = (app, n, more = []) => site.set(app + 'sw.js', SW.replace(RX_BUILD, (_, a) => a + V(n)).replace(RX_FILES, () => 'const FILES = ' + JSON.stringify([...FILES, ...more]) + ';'));
+const put = (app, n, more) => {
+  for (const f of FILES) if (f !== './' && fs.existsSync(path.join(ROOT, f))) site.set(app + f, fs.readFileSync(path.join(ROOT, f)));
+  putPage(app, n); putSw(app, n, more);
+};
+const TYPES = { js: 'text/javascript', css: 'text/css', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp', json: 'application/json', webmanifest: 'application/manifest+json', txt: 'text/plain; charset=utf-8' };
 const server = http.createServer((req, res) => {
-  const p = path.join(SITE, decodeURIComponent(req.url.split('?')[0]).replace(/\/$/, '/index.html'));
-  if (!p.startsWith(SITE) || !fs.existsSync(p)) { res.writeHead(404); res.end(); return; }
-  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end(fs.readFileSync(p));
+  if (down) { req.socket.destroy(); return; }
+  const p = decodeURIComponent(req.url.split('?')[0]).replace(/\/index\.html$/, '/');
+  if (!site.has(p)) { res.writeHead(404); res.end(); return; }
+  // как GitHub Pages: браузеру разрешено держать файл 10 минут
+  res.writeHead(200, { 'Content-Type': TYPES[p.split('.').pop()] || 'text/html; charset=utf-8', 'Cache-Control': 'max-age=600' });
+  res.end(site.get(p));
 });
 
 let fails = 0;
 const ok = (cond, what) => { console.log((cond ? '  ✓ ' : '  ✗ ') + what); if (!cond) fails++; };
 
 (async () => {
+  fs.mkdirSync(WORK, { recursive: true });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const url = `http://127.0.0.1:${server.address().port}/`;
+  const origin = `http://127.0.0.1:${server.address().port}`;
   const browser = await chromium.launch();
 
+  console.log('Файлы:');
+  const repo = execFileSync('git', ['-c', 'core.quotePath=false', 'ls-files', '-co', '--exclude-standard', '-z'], { cwd: ROOT, encoding: 'utf8' })
+    .split('\0').filter((f) => f && fs.existsSync(path.join(ROOT, f)) && !NOT_SITE.some((rx) => rx.test(f)));
+  const lost = repo.filter((f) => !FILES.includes(f === 'index.html' ? './' : f));
+  const extra = FILES.filter((f) => f !== './' && !repo.includes(f));
+  ok(lost.length === 0, 'все файлы сайта есть в списке FILES в sw.js' + (lost.length ? ' — нет: ' + lost.join(', ') : ''));
+  ok(extra.length === 0, 'в списке FILES нет лишнего' + (extra.length ? ' — лишние: ' + extra.join(', ') : ''));
+  const mark = (PAGE.match(RX_META) || [])[2];
+  ok(mark && mark === (SW.match(RX_BUILD) || [])[2], `метка в index.html и sw.js одна и та же (${mark})`);
+
+  put('/', 1);
+  const url = origin + '/';
+
   console.log('Вид:');
-  put('2026-01-01·aaaaaaaa');
   for (const [name, w, h] of [['iphone15', 393, 852], ['ipadmini', 744, 1133], ['ipadmini-land', 1133, 744]]) {
     for (const scheme of ['light', 'dark']) {
-      const ctx = await browser.newContext({ viewport: { width: w, height: h }, colorScheme: scheme, deviceScaleFactor: 1, hasTouch: true });
+      const ctx = await browser.newContext({ viewport: { width: w, height: h }, colorScheme: scheme, deviceScaleFactor: 1, hasTouch: true, serviceWorkers: 'block' });
       const page = await ctx.newPage();
       const errs = [];
       page.on('pageerror', (e) => errs.push(String(e)));
@@ -50,32 +79,137 @@ const ok = (cond, what) => { console.log((cond ? '  ✓ ' : '  ✗ ') + what); i
     }
   }
 
-  console.log('Самообновление:');
-  const ctx = await browser.newContext({ viewport: { width: 393, height: 852 } });
-  const page = await ctx.newPage();
-  put('2026-01-01·aaaaaaaa');
-  await page.goto(url);
-  await page.waitForTimeout(2200); // первая проверка через 1,5 с
-  ok(await page.evaluate(() => window.__upd.on && window.__upd.found === null), 'та же сборка — ничего не происходит');
+  // ---------- обновление: приложение само по себе, без опоры на его содержимое ----------
+  // busy и экран подменяем, чтобы проверка подходила любому приложению; страницу удлиняем, чтобы было что прокручивать
+  const phone = async () => {
+    const ctx = await browser.newContext({ viewport: { width: 393, height: 852 } });
+    await ctx.addInitScript(() => {
+      window.__busy = false; window.__screen = { tab: 'первая' }; window.__restored = null;
+      const fix = (k, v) => Object.defineProperty(window, k, { get: () => v, set() {} });
+      fix('appBusy', () => window.__busy);
+      fix('appScreen', { save: () => window.__screen, restore: (s) => { window.__restored = s; } });
+      document.addEventListener('readystatechange', () => { document.documentElement.style.minHeight = '4000px'; });
+      new MutationObserver((_, o) => { if (document.body) { document.body.style.minHeight = '4000px'; o.disconnect(); } }).observe(document, { childList: true, subtree: true });
+    });
+    return ctx;
+  };
+  const open = async (ctx, addr) => {
+    const page = await ctx.newPage();
+    await page.goto(origin + addr);
+    await page.waitForFunction(() => navigator.serviceWorker.controller, null, { timeout: 8000 }).catch(() => {});
+    await page.waitForTimeout(200);
+    await page.evaluate(() => { window.__same = true; }); // пропадёт, если страница перезагрузится
+    return page;
+  };
+  const build = (page) => page.evaluate(() => window.__upd.build);
+  const found = (page) => page.evaluate(() => window.__upd.found);
+  const same = (page) => page.evaluate(() => window.__same === true);
+  const caches_ = (page) => page.evaluate(async () => (await caches.keys()).sort());
+  const check = (page) => page.evaluate(() => window.__upd.check());
+  const till = (page, key, v) => page.waitForFunction(([k, v]) => window.__upd && window.__upd[k] === v, [key, v], { timeout: 6000 }).then(() => true, () => false);
+  const vis = async (page, state) => {
+    await page.evaluate((s) => {
+      Object.defineProperty(document, 'visibilityState', { get: () => s, configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, state).catch(() => {}); // страница могла уже уйти на новую версию
+    await page.waitForTimeout(1000);
+  };
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
-  put('2026-01-02·bbbbbbbb');
-  await page.evaluate(() => window.__upd.check());
-  await page.waitForFunction(() => window.__upd && window.__upd.build === '2026-01-02·bbbbbbbb', null, { timeout: 5000 }).catch(() => {});
-  ok(await page.evaluate(() => window.__upd.build) === '2026-01-02·bbbbbbbb', 'новая сборка, человек свободен — обновилось само');
-  ok(!/[?&]v=/.test(page.url()), 'адрес после обновления чистый');
+  console.log('Обновление в фоне:');
+  put('/one/', 1);
+  let ctx = await phone(), page = await open(ctx, '/one/?class=7#part');
+  ok(eq([await page.evaluate(() => window.__upd.on), await found(page), await caches_(page)], [true, '', ['app:/one/:' + V(1)]]), 'первый запуск — копия на устройстве, имя из адреса приложения');
+  await vis(page, 'hidden'); await vis(page, 'visible');
+  ok(await same(page), 'та же версия — свернули и вернулись, ничего не происходит');
 
-  await page.fill('#note', 'пишу заметку');
-  await page.focus('#note');
-  put('2026-01-03·cccccccc');
-  await page.evaluate(() => window.__upd.check());
+  const note = await page.$('#note'); // заметка есть только в самом шаблоне
+  if (note) { await note.fill('пишу заметку'); await note.evaluate((el) => el.blur()); }
+  await page.evaluate(() => { window.scrollTo(0, 777); window.__screen = { tab: 'третья' }; });
+  put('/one/', 2);
+  const before = await page.screenshot();
+  await check(page);
+  ok(await till(page, 'found', V(2)), 'новая версия скачалась');
   await page.waitForTimeout(500);
-  ok(await page.evaluate(() => window.__upd.build) === '2026-01-02·bbbbbbbb', 'человек печатает — не перезагрузилось');
-  ok(await page.isVisible('#updbar'), 'показана плашка «Обновить»');
-  await page.screenshot({ path: path.join(WORK, 'updbar.png') });
-  await page.click('#updbar [data-upd="go"]');
-  await page.waitForFunction(() => window.__upd && window.__upd.build === '2026-01-03·cccccccc', null, { timeout: 5000 }).catch(() => {});
-  ok(await page.evaluate(() => window.__upd.build) === '2026-01-03·cccccccc', 'кнопка «Обновить» — обновилось');
-  ok(await page.inputValue('#note') === 'пишу заметку', 'заметка сохранилась');
+  ok(await same(page) && await build(page) === V(1) && before.equals(await page.screenshot()), 'на экране ничего не изменилось, перезагрузки нет');
+  await vis(page, 'hidden');
+  ok(await till(page, 'build', V(2)), 'свернули — включилась новая версия');
+  ok(await page.evaluate(() => Math.round(window.scrollY)) === 777, 'прокрутка на месте');
+  ok(eq(await page.evaluate(() => window.__restored), { tab: 'третья' }), 'свой экран вернулся (appScreen)');
+  ok(page.url() === origin + '/one/?class=7#part', 'адрес прежний, без служебной метки');
+  ok(eq(await caches_(page), ['app:/one/:' + V(2)]), 'прежняя копия удалена');
+  if (note) ok(await page.inputValue('#note') === 'пишу заметку', 'заметка сохранилась');
+
+  await page.evaluate(() => {
+    window.__same = true;
+    const t = document.createElement('textarea'); t.id = '__field'; document.body.prepend(t); t.focus();
+  });
+  put('/one/', 3);
+  await check(page); await till(page, 'found', V(3));
+  await vis(page, 'hidden');
+  ok(await same(page), 'курсор в поле ввода — не обновляется, даже если свернули');
+  await vis(page, 'visible');
+  await page.evaluate(() => { document.activeElement.blur(); window.__busy = true; });
+  await vis(page, 'hidden');
+  ok(await same(page), 'appBusy вернула true — не обновляется');
+  await vis(page, 'visible');
+  await page.evaluate(() => { window.__busy = false; });
+  await page.waitForTimeout(300);
+  ok(await same(page), 'освободился, но приложение на экране — не перезагружается');
+  await vis(page, 'hidden');
+  ok(await till(page, 'build', V(3)), 'свернули свободным — обновилось');
+
+  put('/one/', 4);
+  await check(page); await till(page, 'found', V(4));
+  await page.close(); page = await open(ctx, '/one/');
+  ok(await till(page, 'build', V(4)), 'закрыли и открыли заново — сразу новая версия');
+
+  console.log('Только целиком и одной версии:');
+  putSw('/one/', 5); // sw.js уже новый, а страницу сервер отдаёт прежнюю
+  await check(page); await page.waitForTimeout(1000);
+  ok(eq([await found(page), await caches_(page)], ['', ['app:/one/:' + V(4)]]), 'метки не совпали — работает прежняя версия');
+  put('/one/', 5, ['img/проба 1.txt']); // файл из списка не скачивается
+  await check(page); await page.waitForTimeout(1000);
+  ok(eq([await found(page), await caches_(page)], ['', ['app:/one/:' + V(4)]]), 'один файл не скачался — работает прежняя версия');
+  site.set('/one/img/проба 1.txt', 'картинка');
+  await check(page);
+  ok(await till(page, 'found', V(5)), 'всё на месте — новая версия принята');
+  await vis(page, 'hidden');
+  ok(await till(page, 'build', V(5)), 'и включилась');
+
+  console.log('Два приложения на одном адресе:');
+  put('/one-2/', 1); put('/', 1); // похожее имя и приложение в корне
+  const two = await open(ctx, '/one-2/'), root = await open(ctx, '/');
+  await page.evaluate(() => caches.open('чужая копия'));
+  const others = ['app:/:' + V(1), 'app:/one-2/:' + V(1), 'чужая копия'];
+  put('/one/', 6);
+  await check(page); await till(page, 'found', V(6)); await vis(page, 'hidden');
+  ok(await till(page, 'build', V(6)), 'первое обновилось');
+  ok(eq(await caches_(page), [...others, 'app:/one/:' + V(6)].sort()), 'чужие копии целы');
+  put('/', 2);
+  await check(root); await till(root, 'found', V(2)); await vis(root, 'hidden'); await till(root, 'build', V(2));
+  ok(eq(await caches_(page), ['app:/:' + V(2), 'app:/one-2/:' + V(1), 'app:/one/:' + V(6), 'чужая копия'].sort()), 'приложение в корне тоже чужого не трогает');
+  ok(await same(two) && await build(two) === V(1), 'второе не заметило');
+
+  console.log('Без интернета:');
+  put('/one-2/', 2, ['img/проба 1.txt']); site.set('/one-2/img/проба 1.txt', 'картинка');
+  await check(two); await till(two, 'found', V(2));
+  for (const p of [page, two, root]) await p.close();
+  down = true; await ctx.setOffline(true);
+  const errs = [];
+  for (const [addr, n] of [['/one/', 6], ['/one/index.html', 6], ['/one-2/?class=7', 2], ['/', 2]]) {
+    const p = await ctx.newPage();
+    p.on('pageerror', (e) => errs.push(String(e)));
+    p.on('requestfailed', (r) => { if (r.url().startsWith(origin) && !/\/sw\.js$/.test(r.url())) errs.push(r.url()); });
+    const opened = await p.goto(origin + addr).then(() => true, () => false);
+    ok(opened && await till(p, 'build', V(n)), `${addr} открывается`);
+    if (addr.startsWith('/one-2/') && opened) ok(await p.evaluate(() => fetch('img/проба 1.txt').then((r) => r.text(), () => '')) === 'картинка', 'файл из папки — тоже с устройства');
+    if (opened) await check(p);
+    await p.close();
+  }
+  ok(errs.length === 0, 'без ошибок ' + errs.join('; '));
+  down = false; await ctx.setOffline(false);
+  await ctx.close();
 
   await browser.close();
   server.close();

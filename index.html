@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta name="app-build" content="2026-11-22·8c426d7d">
+<meta name="app-build" content="2026-12-22·a8f55701">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
@@ -15,8 +15,8 @@
 <title>Приложение</title>
 <!--
   Шаблон небольшого веб-приложения. Всё в одном файле, без внешних библиотек.
-  Метка сборки (app-build) должна оставаться в самом начале файла: её ставит tools/stamp.py,
-  а приложение сравнивает её со свежим index.html на сайте и обновляется само (блок «Самообновление» ниже).
+  Метка сборки (app-build) должна оставаться в самом начале файла: её ставит tools/stamp.py — ту же, что в sw.js.
+  sw.js хранит копию приложения на устройстве и скачивает новую версию в фоне (блок «обновление в фоне» ниже).
 -->
 <style>
   :root {
@@ -162,29 +162,6 @@
 
   footer { text-align: center; font-size: 15px; color: var(--muted); margin-top: 32px; }
 
-  /* плашка «Вышла новая версия» */
-  #updbar {
-    position: fixed;
-    left: 50%;
-    bottom: calc(16px + env(safe-area-inset-bottom));
-    transform: translateX(-50%);
-    width: min(560px, calc(100% - 32px));
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 12px 12px 12px 20px;
-    background: var(--card);
-    color: var(--text);
-    border: 1px solid var(--line);
-    border-radius: 18px;
-    box-shadow: 0 8px 30px rgba(0, 0, 0, .18);
-    z-index: 100;
-  }
-  #updbar span { flex: 1; line-height: 1.3; }
-  #updbar small { display: block; color: var(--muted); font-size: 15px; }
-  #updbar .btn { min-height: 46px; padding: 10px 18px; }
-  #updbar .x { border: 0; background: transparent; color: var(--muted); font-size: 22px; min-width: 44px; min-height: 44px; cursor: pointer; }
-
   #toast {
     position: fixed;
     left: 50%;
@@ -242,7 +219,7 @@
     <h2>Заметка</h2>
     <label for="note">Сохраняется на этом устройстве</label>
     <textarea id="note" placeholder="Напишите что-нибудь…"></textarea>
-    <p class="muted" style="margin-top:12px">Пока вы печатаете, приложение не обновится само — покажет кнопку «Обновить».</p>
+    <p class="muted" style="margin-top:12px">Новая версия приложения включится сама, когда вы его свернёте. Заметка останется на месте.</p>
   </section>
 
   <footer>Версия <span id="ver"></span> · <button type="button" class="btn ghost" id="checkupd" style="min-height:44px;font-size:15px;padding:6px 10px">проверить обновление</button></footer>
@@ -295,112 +272,110 @@
   note.value = store.get('note', '');
   note.addEventListener('input', () => store.set('note', note.value));
 
-  // ---------- самообновление ----------
-  // В начале index.html лежит метка сборки <meta name="app-build">, её ставит tools/stamp.py.
-  // При открытии, при возврате в приложение и раз в 10 минут скачиваем начало свежего index.html (несколько КБ)
-  // и сравниваем метки. Нашлась новая сборка: если человек ничем не занят — перезагружаемся сразу,
-  // если занят (см. isBusy) — показываем плашку «Обновить».
+  // ---------- что приложение сообщает обновлению ----------
+  // Обе настройки — до блока «обновление в фоне» и после того, как первый экран нарисован.
+
+  // Обновляться сейчас нельзя? Вернуть true, пока идёт тест, открыто окно, играет звук, не сохранена форма…
+  // Курсор в поле ввода учитывается и без этого.
+  window.appBusy = window.appBusy || (() => false);
+
+  // Свой экран: save — что запомнить перед обновлением, restore — вернуть это в новой версии.
+  // Прокрутка страницы, адрес и всё из store сохраняются и без этого. Пример для приложения со вкладками:
+  //   window.appScreen = { save: () => ({ tab }), restore: (s) => { if (TABS.includes(s.tab)) showTab(s.tab); } };
+  window.appScreen = window.appScreen || { save: () => null, restore: () => {} };
+
+  // ---------- обновление в фоне ----------
+  // Новую версию скачивает sw.js, пока приложением пользуются: ничего не показываем и не перезагружаем под пальцами.
+  // Скачалась — включается, когда приложение свернули; не успела — когда в него вернулись и ещё не тронули;
+  // или сама, при следующем запуске. Экран и прокрутка возвращаются на место.
   const BUILD = (document.querySelector('meta[name="app-build"]') || {}).content || '';
-  const UPD_ON = !!BUILD && BUILD !== 'dev' && /^https?:$/.test(location.protocol);
-  const UPD_KEY = APP_KEY + ':upd';
-  let updNew = null, updAt = 0, updBusy = false, updGoing = false;
+  const UPD_ON = !!BUILD && 'serviceWorker' in navigator && /^https?:$/.test(location.protocol);
+  const BASE = new URL('./', location.href).pathname; // адрес приложения: у каждого на github.io свои ключи
+  const sess = {
+    get(k) { try { return JSON.parse(sessionStorage.getItem('app:' + BASE + ':' + k) || 'null'); } catch (e) { return null; } },
+    set(k, v) { try { sessionStorage.setItem('app:' + BASE + ':' + k, JSON.stringify(v)); return true; } catch (e) { return false; } },
+    del(k) { try { sessionStorage.removeItem('app:' + BASE + ':' + k); } catch (e) { /* нет хранилища */ } }
+  };
+  let updNew = '';    // метка скачанной версии, которая ждёт включения
+  let updReg = null;
   $('#ver').textContent = BUILD || '—';
 
-  // «Посреди работы»: курсор в поле ввода или приложение само сказало, что занято.
-  // В своём приложении добавьте сюда свои условия (идёт тест, открыто окно, не сохранена форма…).
-  window.appBusy = window.appBusy || (() => false);
   function isBusy() {
     const a = document.activeElement;
     if (a && (a.matches('input, textarea, select') || a.isContentEditable)) return true;
-    try { return !!window.appBusy(); } catch (e) { return false; }
+    try { return !!window.appBusy(); } catch (e) { return true; } // не поняли, занято ли, — не мешаем
   }
 
-  const updGet = () => { try { return JSON.parse(sessionStorage.getItem(UPD_KEY) || 'null'); } catch (e) { return null; } };
-  const updPut = (v) => { try { if (v) sessionStorage.setItem(UPD_KEY, JSON.stringify(v)); else sessionStorage.removeItem(UPD_KEY); } catch (e) { /* нет хранилища */ } };
+  // какая версия лежит на устройстве — отвечает sw.js
+  function updAsk() {
+    const c = navigator.serviceWorker.controller;
+    if (!c) return;
+    const ch = new MessageChannel();
+    ch.port1.onmessage = (e) => {
+      updNew = typeof e.data === 'string' && e.data !== BUILD ? e.data : '';
+      if (document.visibilityState !== 'visible') updGo();
+    };
+    c.postMessage('build', [ch.port2]);
+  }
 
-  async function updCheck(force) {
-    if (!UPD_ON || updBusy || updGoing || (!force && Date.now() - updAt < 60000) || navigator.onLine === false) return null;
-    updBusy = true; updAt = Date.now();
-    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
-    const tm = setTimeout(() => ctl && ctl.abort(), 9000);
-    let found = null;
+  // Есть ли на сайте версия новее: браузер сверяет короткий sw.js, остальное скачивается, только если она есть.
+  // Ответ: true — есть, false — нет, null — проверить не вышло.
+  async function updCheck() {
+    if (!UPD_ON || navigator.onLine === false) return null;
     try {
-      // ?upd=время — чтобы не получить старую копию из кэша браузера или GitHub Pages
-      const r = await fetch(location.pathname + '?upd=' + Date.now(), { cache: 'no-store', headers: { Range: 'bytes=0-4095' }, signal: ctl ? ctl.signal : undefined });
-      let txt = '';
-      if (r.body && r.body.getReader && typeof TextDecoder === 'function') {
-        const rd = r.body.getReader(), dec = new TextDecoder();
-        while (txt.length < 16384) {
-          const x = await rd.read();
-          if (x.done) break;
-          txt += dec.decode(x.value, { stream: true });
-          if (/name="app-build" content="[^"]*"/.test(txt)) break;
-        }
-        try { rd.cancel(); } catch (e) { /* уже закрыт */ }
-      } else txt = (await r.text()).slice(0, 16384);
-      const m = (r.ok || r.status === 206) && txt.match(/name="app-build" content="([^"]+)"/);
-      if (m && m[1] !== BUILD && m[1] !== 'dev') { found = updNew = m[1]; updTick(); }
-    } catch (e) { /* нет связи — проверим в следующий раз */ }
-    clearTimeout(tm); updBusy = false;
-    return found;
+      if (updReg) await updReg.update();
+      else { updReg = await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }); updAsk(); }
+      return !!(updNew || (updReg.active && (updReg.installing || updReg.waiting)));
+    } catch (e) { return null; }
   }
 
-  function updTick() {
-    if (!updNew || updGoing) return;
-    const tried = updGet();
-    // защита от петли: если уже дважды за 10 минут пытались обновиться до этой сборки — только плашка
-    const looping = tried && tried.to === updNew && tried.n >= 2 && Date.now() - tried.at < 600000;
-    if (isBusy() || looping) updBar(true); else updGo();
-  }
+  // адрес без служебной метки; остальные параметры (?class=7) остаются
+  const query = () => location.search.slice(1).split('&').filter((p) => p && !/^(app-v=|v=\d{4}-\d\d-\d\d(·|%C2%B7))/i.test(p));
 
   function updGo() {
-    if (!updNew || updGoing) return;
-    updGoing = true;
-    const tried = updGet();
-    updPut({ to: updNew, at: Date.now(), n: tried && tried.to === updNew ? (tried.n || 0) + 1 : 1 });
-    toast('Обновляю приложение…', 2000);
-    setTimeout(() => location.replace(location.pathname + '?v=' + encodeURIComponent(updNew) + location.hash), 600);
+    if (!updNew || isBusy()) return false;
+    const was = sess.get('upd');
+    if (was && was.to === updNew && Date.now() - was.at < 600000) return false; // только что пробовали, а версия прежняя: по кругу не ходим
+    let screen;
+    try { screen = window.appScreen.save(); } catch (e) { return false; } // экран не запомнить — включится при следующем запуске
+    if (!sess.set('back', { screen, y: Math.round(window.scrollY), at: Date.now() }) || !sess.set('upd', { to: updNew, at: Date.now() })) return false;
+    location.replace(location.pathname + '?' + query().concat('app-v=' + encodeURIComponent(updNew)).join('&') + location.hash);
+    return true;
   }
 
-  function updBar(on) {
-    let el = document.getElementById('updbar');
-    if (!on) { if (el) el.remove(); return; }
-    if (el) return;
-    el = document.createElement('div');
-    el.id = 'updbar';
-    el.setAttribute('role', 'status');
-    el.innerHTML = '<span><b>Вышла новая версия</b><small>Обновление займёт пару секунд</small></span>'
-      + '<button type="button" class="btn" data-upd="go">Обновить</button>'
-      + '<button type="button" class="x" data-upd="x" aria-label="Позже">✕</button>';
-    el.addEventListener('click', (e) => {
-      const b = e.target.closest('[data-upd]');
-      if (!b) return;
-      if (b.dataset.upd === 'go') updGo(); else { el.remove(); updNew = null; }
-    });
-    document.body.appendChild(el);
+  // открылись после обновления — возвращаем экран и прокрутку
+  (async () => {
+    const back = sess.get('back');
+    sess.del('back');
+    const fresh = /[?&]app-v=/.test(location.search);
+    const q = query().join('&');
+    if (location.search.slice(1) !== q) { try { history.replaceState(null, '', location.pathname + (q ? '?' + q : '') + location.hash); } catch (e) { /* не страшно */ } }
+    if (!fresh || !back || Date.now() - back.at > 86400000) return;
+    try {
+      const wait = back.screen == null ? null : window.appScreen.restore(back.screen);
+      if (wait && wait.then) await wait; // экран рисуется не сразу — прокрутим, когда будет готов
+    } catch (e) { /* не вышло — откроется первый экран */ }
+    window.scrollTo({ top: back.y || 0, behavior: 'instant' });
+  })();
+
+  if (UPD_ON) {
+    navigator.serviceWorker.addEventListener('controllerchange', updAsk);
+    updCheck();
+    // со значка приложение часто не открывается заново, а продолжается с прошлого раза — само за новой версией не сходит
+    document.addEventListener('visibilitychange', () => { if (!updGo() && document.visibilityState === 'visible') updCheck(); });
+    window.addEventListener('pageshow', (e) => { if (e.persisted && !updGo()) updCheck(); });
+    window.addEventListener('online', updCheck);
+    setInterval(() => { if (document.visibilityState === 'visible') updCheck(); }, 600000);
   }
 
   $('#checkupd').addEventListener('click', async () => {
     if (!UPD_ON) { toast('Проверка работает только на сайте'); return; }
-    toast('Проверяю…', 1200);
-    const f = await updCheck(true);
-    if (!f) toast('Это последняя версия');
+    const r = await updCheck();
+    toast(r === null ? 'Не получилось проверить. Есть ли интернет?' : r ? 'Есть новая версия — включится, когда свернёте приложение' : 'Это последняя версия', 3500);
   });
 
-  if (UPD_ON) {
-    const was = updGet();
-    if (was && was.to === BUILD) { updPut(null); setTimeout(() => toast('Приложение обновлено'), 500); }
-    // убираем ?v=… из адреса после обновления
-    if (/[?&]v=/.test(location.search) && history.replaceState) { try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) { /* не страшно */ } }
-    setTimeout(() => updCheck(true), 1500);
-    setInterval(() => { if (document.visibilityState === 'visible') updCheck(); }, 600000);
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') updCheck(true); });
-    window.addEventListener('pageshow', (e) => { if (e.persisted) updCheck(true); });
-    window.addEventListener('online', () => updCheck(true));
-  }
-
   // для проверок (tools/check.js)
-  window.__upd = { get build() { return BUILD; }, get on() { return UPD_ON; }, get found() { return updNew; }, check: () => updCheck(true), busy: isBusy };
+  window.__upd = { get build() { return BUILD; }, get on() { return UPD_ON; }, get found() { return updNew; }, check: updCheck, busy: isBusy };
 })();
 </script>
 </body>
