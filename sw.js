@@ -1,0 +1,58 @@
+// Служебный файл (service worker): приложение открывается с устройства сразу, даже без сети,
+// а новая версия скачивается в фоне и включается, когда приложение свернули или открыли заново.
+// - У каждой версии своя копия файлов. Метку версии сюда и в index.html ставит tools/stamp.py, она одна и та же.
+// - Новая копия принимается только целиком и только если страница в ней — той же версии: сразу после выкладки серверы
+//   несколько минут отдают то новые файлы, то прежние. Не сошлось — работает прежняя копия, попробуем в следующий раз.
+// - Когда новая версия включена, страница узнаёт об этом по событию controllerchange (блок «обновление в фоне» в index.html).
+const BUILD = '2026-12-22·a8f55701';
+// Все файлы сайта, кроме самого sw.js. './' — это index.html. Добавили картинку — впишите: 'img/cat.png'.
+const FILES = ['./'];
+
+// Адрес github.io общий для всех приложений, поэтому имя копии берём из адреса приложения. Вручную не прописывать.
+const BASE = new URL(self.registration.scope).pathname; // например, /drobi/
+const MINE = 'app:' + BASE + ':';
+const CACHE = MINE + BUILD;
+const HOME = new URL('./', self.registration.scope).href;
+const URLS = new Set(FILES.map((f) => new URL(f, HOME).href));
+
+async function load(cache, url) {
+  // метка в адресе — чтобы не получить прежний файл из кэша браузера или GitHub Pages
+  const r = await fetch(new Request(url + '?v=' + encodeURIComponent(BUILD), { cache: 'reload' }));
+  if (r.status !== 200) throw new Error(url + ': ' + r.status);
+  if (url === HOME) {
+    const text = await r.clone().text();
+    if (!text.includes('<meta name="app-build" content="' + BUILD + '">')) throw new Error('страница другой версии');
+  }
+  await cache.put(url, r);
+}
+async function install() {
+  try {
+    const cache = await caches.open(CACHE);
+    await Promise.all([...URLS].map((u) => load(cache, u)));
+  } catch (e) {
+    await caches.delete(CACHE);
+    throw e;
+  }
+  await self.skipWaiting();
+}
+self.addEventListener('install', (e) => e.waitUntil(install()));
+self.addEventListener('activate', (e) => {
+  // удаляем только свои прежние копии; чужие не трогаем
+  e.waitUntil(caches.keys()
+    .then((keys) => Promise.all(keys.filter((k) => k.startsWith(MINE) && k !== CACHE).map((k) => caches.delete(k))))
+    .then(() => self.clients.claim()));
+});
+// страница спрашивает, какая версия лежит на устройстве
+self.addEventListener('message', (e) => { if (e.data === 'build' && e.ports[0]) e.ports[0].postMessage(BUILD); });
+
+self.addEventListener('fetch', (e) => {
+  const req = e.request;
+  // Range — звук и видео: Safari ждёт от них ответ по частям, поэтому такие запросы идут в сеть
+  if (req.method !== 'GET' || req.headers.has('range')) return;
+  const u = new URL(req.url);
+  if (u.searchParams.has('upd')) return; // так проверяли обновление прежние версии шаблона — им нужен ответ сайта
+  let url = u.origin + u.pathname;
+  if (url === HOME + 'index.html') url = HOME;
+  if (!URLS.has(url)) return; // не наш файл — из сети
+  e.respondWith(caches.open(CACHE).then((c) => c.match(url)).then((r) => r || fetch(req)));
+});
