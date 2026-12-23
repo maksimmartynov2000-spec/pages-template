@@ -2,7 +2,8 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta name="app-build" content="2026-12-23·31ffc1ea">
+<meta name="app-build" content="2026-12-23·500f2386">
+<meta name="app-version" content="1">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
@@ -15,6 +16,7 @@
 <title>Приложение</title>
 <!--
   Шаблон небольшого веб-приложения. Всё в одном файле, без внешних библиотек.
+  Версия для людей (app-version) — целое число: каждый PR, который меняет приложение, поднимает его на 1.
   Метка сборки (app-build) должна оставаться в самом начале файла: её ставит tools/stamp.py — ту же, что в sw.js.
   sw.js хранит копию приложения на устройстве и скачивает новую версию в фоне (блок «обновление в фоне» ниже).
 -->
@@ -236,6 +238,8 @@
   'use strict';
 
   // ---------- хранилище: localStorage может быть недоступен (частный режим) — тогда просто не сохраняем ----------
+  // Старые сохранения должны читаться всегда: ключи не переименовывать; поменялся вид данных — прочитать прежний
+  // и перевести в новый. Образцы прежних сохранений — в tools/saves.json, их проверяет tools/check.js.
   const APP_KEY = 'app-' + location.pathname.replace(/[^a-z0-9]+/gi, '-'); // у каждого приложения на github.io свой ключ
   const store = {
     get(k, def) { try { const v = localStorage.getItem(APP_KEY + ':' + k); return v === null ? def : JSON.parse(v); } catch (e) { return def; } },
@@ -303,7 +307,8 @@
   };
   let updNew = '';    // метка скачанной версии, которая ждёт включения
   let updReg = null;
-  $('#ver').textContent = BUILD || '—';
+  // человеку показываем целое число, метка BUILD — только для обновления
+  $('#ver').textContent = (document.querySelector('meta[name="app-version"]') || {}).content || '—';
 
   function isBusy() {
     const a = document.activeElement;

@@ -1,5 +1,5 @@
 // Проверка: вид на ширине 393 (iPhone 15) и 744 (iPad mini), светлая и тёмная тема; список файлов в sw.js;
-// обновление в фоне, работа без интернета, два приложения на одном адресе.
+// номер версии, старые сохранения, обновление в фоне, работа без интернета, два приложения на одном адресе.
 // Запуск: node tools/check.js   (нужен Playwright; скриншоты — в .work/)
 const { chromium } = require('playwright');
 const { execFileSync } = require('child_process');
@@ -56,6 +56,31 @@ const ok = (cond, what) => { console.log((cond ? '  ✓ ' : '  ✗ ') + what); i
   ok(extra.length === 0, 'в списке FILES нет лишнего' + (extra.length ? ' — лишние: ' + extra.join(', ') : ''));
   const mark = (PAGE.match(RX_META) || [])[2];
   ok(mark && mark === (SW.match(RX_BUILD) || [])[2], `метка в index.html и sw.js одна и та же (${mark})`);
+
+  // ---------- номер версии: целое число, +1 в каждом PR, который меняет приложение ----------
+  console.log('Версия:');
+  const git = (...a) => { try { return execFileSync('git', ['-c', 'core.quotePath=false', ...a], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 1 << 28 }).trimEnd(); } catch (e) { return null; } };
+  const RX_VER = /<meta name="app-version" content="([^"]*)">/;
+  const verOf = (html) => Number(((html || '').match(RX_VER) || [])[1]) || 0;
+  const rawVer = (PAGE.match(RX_VER) || [])[1], ver = verOf(PAGE);
+  ok(/^[1-9]\d*$/.test(rawVer || ''), `номер версии — целое число (${rawVer})`);
+  const base = git('merge-base', 'origin/main', 'HEAD');
+  if (!base) console.log('  – сравнить с main не с чем (нет origin/main)');
+  else {
+    // метки и номер сами по себе — не изменение приложения
+    const bare = (t) => (t || '').replace(RX_META, '$1').replace(RX_BUILD, '$1').replace(/<meta name="app-version"[^>]*>\n?/, '').trimEnd();
+    const names = (git('diff', '--name-only', base) || '').split('\n').concat(repo.filter((f) => git('cat-file', '-e', base + ':' + f) === null));
+    const changed = names.some((f) => f === 'index.html' || f === 'sw.js'
+      ? bare(git('show', base + ':' + f)) !== bare(fs.existsSync(path.join(ROOT, f)) ? fs.readFileSync(path.join(ROOT, f), 'utf8') : '')
+      : f && !NOT_SITE.some((rx) => rx.test(f)));
+    const was = verOf(git('show', base + ':index.html')), main = verOf(git('show', 'origin/main:index.html'));
+    // приложение только что создано из шаблона: в main один коммит, номер в нём — от шаблона
+    const first = git('rev-list', '--count', base) === '1' && git('rev-parse', '--is-shallow-repository') === 'false';
+    if (!main) ok(ver >= 1, 'в main номера ещё нет — начинаем отсчёт');
+    else if (!changed) ok(ver === was, `приложение не менялось — номер прежний (${was})`);
+    else if (first) ok(ver === 1, 'первый PR нового приложения — версия 1');
+    else ok(ver === main + 1, `приложение изменилось — номер на 1 больше, чем в main (${main} → ${main + 1})`);
+  }
 
   put('/', 1);
   const url = origin + '/';
@@ -118,13 +143,34 @@ const ok = (cond, what) => { console.log((cond ? '  ✓ ' : '  ✗ ') + what); i
     }, state).catch(() => {}); // страница могла уже уйти на новую версию
     await page.waitForTimeout(1000);
   };
+  const saved = (page) => page.evaluate(() => Object.keys(localStorage).sort());
   const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const updated = async (page, v) => eq(await page.evaluate(() => [window.__early, window.appUpdated]), [v, v]); // и до первого экрана, и потом
+
+  console.log('Старые сохранения:');
+  put('/saves/', 1);
+  for (const s of JSON.parse(fs.readFileSync(path.join(__dirname, 'saves.json'), 'utf8'))) {
+    const c = await browser.newContext({ viewport: { width: 393, height: 852 }, serviceWorkers: 'block' });
+    // ключ — как APP_KEY в index.html; поменяли его в приложении — прогресс у людей пропадёт, и проверка это покажет
+    await c.addInitScript((d) => { for (const k in d) localStorage.setItem('app-' + location.pathname.replace(/[^a-z0-9]+/gi, '-') + ':' + k, JSON.stringify(d[k])); }, s['данные']);
+    const p = await c.newPage(), bad = [];
+    p.on('pageerror', (e) => bad.push(String(e)));
+    await p.goto(origin + '/saves/');
+    await p.waitForTimeout(300);
+    for (const [sel, want] of Object.entries(s['видно'])) {
+      const got = await p.evaluate((q) => { const el = document.querySelector(q); return el && ('value' in el ? el.value : el.textContent.trim()); }, sel);
+      if (got !== want) bad.push(`${sel}: «${got}» вместо «${want}»`);
+    }
+    ok(bad.length === 0, s['что'] + (bad.length ? ' — ' + bad.join('; ') : ''));
+    await c.close();
+  }
 
   console.log('Обновление в фоне:');
   put('/one/', 1);
   let ctx = await phone(), page = await open(ctx, '/one/?class=7#part');
   ok(eq([await page.evaluate(() => window.__upd.on), await found(page), await caches_(page)], [true, '', ['app:/one/:' + V(1)]]), 'первый запуск — копия на устройстве, имя из адреса приложения');
+  // версия может стоять и в закрытых настройках — главное, чтобы была на странице
+  ok(new RegExp('Версия\\s*' + ver + '(?![\\d·.-])').test(await page.evaluate(() => { const b = document.body.cloneNode(true); b.querySelectorAll('script, style').forEach((x) => x.remove()); return b.textContent; })), `человек видит «Версия ${ver}»`);
   ok(await updated(page, false), 'обычный запуск — appUpdated: false');
   await vis(page, 'hidden'); await vis(page, 'visible');
   ok(await same(page), 'та же версия — свернули и вернулись, ничего не происходит');
@@ -132,6 +178,7 @@ const ok = (cond, what) => { console.log((cond ? '  ✓ ' : '  ✗ ') + what); i
   const note = await page.$('#note'); // заметка есть только в самом шаблоне
   if (note) { await note.fill('пишу заметку'); await note.evaluate((el) => el.blur()); }
   await page.evaluate(() => { window.scrollTo(0, 777); window.__screen = { tab: 'третья' }; });
+  const keys = await saved(page);
   put('/one/', 2);
   const before = await page.screenshot();
   await check(page);
@@ -143,6 +190,8 @@ const ok = (cond, what) => { console.log((cond ? '  ✓ ' : '  ✗ ') + what); i
   ok(await page.evaluate(() => Math.round(window.scrollY)) === 777, 'прокрутка на месте');
   ok(eq(await page.evaluate(() => window.__restored), { tab: 'третья' }), 'свой экран вернулся (appScreen)');
   ok(await updated(page, true), 'appUpdated: true, и готов до первого экрана — заставку можно не показывать');
+  const kept = await saved(page);
+  ok(keys.every((k) => kept.includes(k)), 'сохранения на месте');
   ok(page.url() === origin + '/one/?class=7#part', 'адрес прежний, без служебной метки');
   ok(eq(await caches_(page), ['app:/one/:' + V(2)]), 'прежняя копия удалена');
   if (note) ok(await page.inputValue('#note') === 'пишу заметку', 'заметка сохранилась');
