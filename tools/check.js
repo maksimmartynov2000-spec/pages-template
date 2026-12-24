@@ -1,5 +1,5 @@
 // Проверка: вид на ширине 393 (iPhone 15) и 744 (iPad mini), светлая и тёмная тема; список файлов в sw.js;
-// номер версии, старые сохранения, обновление в фоне, работа без интернета, два приложения на одном адресе.
+// номер версии, старые сохранения, обновление в фоне, стёртая копия, работа без интернета, два приложения на одном адресе.
 // Запуск: node tools/check.js   (нужен Playwright; скриншоты — в .work/)
 const { chromium } = require('playwright');
 const { execFileSync } = require('child_process');
@@ -21,6 +21,7 @@ const FILES = [...((SW.match(RX_FILES) || [])[1] || '').matchAll(/(['"])(.+?)\1/
 // Сайт на время проверок — в памяти: адрес → содержимое. Приложения лежат в папках, как на github.io.
 const site = new Map();
 let down = false; // «интернета нет»
+let slow = 0;     // на сколько мс задерживать файлы, которые качает sw.js (у них ?v= в адресе)
 const V = (n) => `2026-01-0${n}·${String(n).repeat(8)}`;
 const putPage = (app, n) => site.set(app, PAGE.replace(RX_META, (_, a) => a + V(n)));
 const putSw = (app, n, more = []) => site.set(app + 'sw.js', SW.replace(RX_BUILD, (_, a) => a + V(n)).replace(RX_FILES, () => 'const FILES = ' + JSON.stringify([...FILES, ...more]) + ';'));
@@ -29,12 +30,13 @@ const put = (app, n, more) => {
   putPage(app, n); putSw(app, n, more);
 };
 const TYPES = { js: 'text/javascript', css: 'text/css', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp', json: 'application/json', webmanifest: 'application/manifest+json', txt: 'text/plain; charset=utf-8' };
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
+  if (slow && req.url.includes('?v=')) await new Promise((r) => setTimeout(r, slow));
   if (down) { req.socket.destroy(); return; }
   const p = decodeURIComponent(req.url.split('?')[0]).replace(/\/index\.html$/, '/');
   if (!site.has(p)) { res.writeHead(404); res.end(); return; }
-  // как GitHub Pages: браузеру разрешено держать файл 10 минут
-  res.writeHead(200, { 'Content-Type': TYPES[p.split('.').pop()] || 'text/html; charset=utf-8', 'Cache-Control': 'max-age=600' });
+  // как GitHub Pages: браузеру разрешено держать файл 10 минут. В /fix/ — нельзя: иначе он откроет страницу без сети и без нашей копии
+  res.writeHead(200, { 'Content-Type': TYPES[p.split('.').pop()] || 'text/html; charset=utf-8', 'Cache-Control': p.startsWith('/fix/') ? 'no-store' : 'max-age=600' });
   res.end(site.get(p));
 });
 
@@ -249,6 +251,44 @@ const ok = (cond, what) => { console.log((cond ? '  ✓ ' : '  ✗ ') + what); i
   await check(root); await till(root, 'found', V(2)); await vis(root, 'hidden'); await till(root, 'build', V(2));
   ok(eq(await caches_(page), ['app:/:' + V(2), 'app:/one-2/:' + V(1), 'app:/one/:' + V(6), 'чужая копия'].sort()), 'приложение в корне тоже чужого не трогает');
   ok(await same(two) && await build(two) === V(1), 'второе не заметило');
+
+  console.log('Копию на устройстве стёрли:');
+  put('/fix/', 1, ['img/a.txt']); site.set('/fix/img/a.txt', 'картинка');
+  let fix = await open(ctx, '/fix/');
+  const FIX = 'app:/fix/:' + V(1);
+  const inCopy = (p) => p.evaluate(async (n) => (await (await caches.open(n)).keys()).map((r) => new URL(r.url).pathname).sort(), FIX);
+  const filled = async (p) => { for (let i = 0; i < 30; i++) { if (eq(await inCopy(p), ['/fix/', '/fix/img/a.txt'])) return true; await p.waitForTimeout(200); } return false; };
+  const reopen = async (p) => { await p.close(); return open(ctx, '/fix/'); };
+  const foreign = (await caches_(fix)).filter((k) => k !== FIX);
+  const offline = async (on) => { down = on; await ctx.setOffline(on); };
+
+  await fix.evaluate((n) => caches.delete(n), FIX);
+  slow = 1500;
+  fix = await reopen(fix);
+  ok(await build(fix) === V(1) && eq(await inCopy(fix), []), 'открыли с интернетом — приложение на экране раньше, чем докачалась копия');
+  ok(await filled(fix) && await same(fix), 'копия докачалась сама, без перезагрузки');
+  slow = 0;
+  ok(eq((await caches_(fix)).filter((k) => k !== FIX), foreign), 'чужие копии целы');
+  await fix.close(); await offline(true);
+  fix = await ctx.newPage();
+  ok(await fix.goto(origin + '/fix/').then(() => true, () => false) && await build(fix) === V(1), 'и без интернета приложение открывается');
+  ok(await fix.evaluate(() => fetch('img/a.txt').then((r) => r.text(), () => '')) === 'картинка', 'файлы — тоже с устройства');
+
+  await fix.evaluate(async (n) => (await caches.open(n)).delete('img/a.txt'), FIX);
+  await fix.close(); fix = await ctx.newPage();
+  ok(await fix.goto(origin + '/fix/').then(() => true, () => false) && await build(fix) === V(1), 'пропал один файл, связи нет — приложение всё равно открывается');
+  await offline(false);
+  fix = await reopen(fix);
+  ok(await filled(fix), 'связь появилась — файл вернулся');
+
+  await fix.evaluate(async (n) => (await caches.open(n)).delete('img/a.txt'), FIX);
+  putPage('/fix/', 2); site.set('/fix/img/a.txt', 'картинка новой версии'); // страница на сайте уже другая, sw.js — ещё прежний
+  fix = await reopen(fix); await fix.waitForTimeout(1000);
+  ok(await build(fix) === V(1) && eq(await inCopy(fix), ['/fix/']), 'на сайте другая версия — её файлы в копию не попадают');
+  put('/fix/', 2, ['img/a.txt']);
+  await check(fix); await till(fix, 'found', V(2)); await vis(fix, 'hidden');
+  ok(await till(fix, 'build', V(2)) && eq((await caches_(fix)).filter((k) => k.startsWith('app:/fix/')), ['app:/fix/:' + V(2)]), 'выкладка закончилась — обновилось как обычно');
+  await fix.close();
 
   console.log('Без интернета:');
   put('/one-2/', 2, ['img/проба 1.txt']); site.set('/one-2/img/проба 1.txt', 'картинка');
